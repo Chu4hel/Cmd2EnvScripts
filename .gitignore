@@ -14,3 +14,9 @@ Desktop.ini
 
 # Temporary files
 *.tmp
+
+# Backups
+*.bak
+
+# Python
+__pycache__/
