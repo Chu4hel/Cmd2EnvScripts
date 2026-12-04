@@ -1,6 +1,9 @@
 import argparse
 import glob
 import os
+import shutil
+import subprocess
+import time
 
 from _utils import print_color, Colors, cleanup_folder, try_remove_file, try_remove_dir
 
@@ -18,6 +21,8 @@ CACHE_PATHS = [
     # poetry & python
     r"AppData\Local\pypoetry\Cache\artifacts",
     r"AppData\Local\pypoetry\Cache\cache",
+    r"AppData\Local\pip\cache",
+    r"AppData\Local\uv\cache",
 
     # npm / node
     r"AppData\Local\node-gyp\Cache",
@@ -65,6 +70,41 @@ CACHE_PATHS = [
 
     r"AppData\Roaming\Blackmagic Design\DaVinci Resolve\Support\logs",
     r"AppData\Roaming\Blackmagic Design\DaVinci Resolve\Support\.crashreport",
+
+    # Steam
+    r"AppData\Local\Steam\htmlcache\Cache",
+    r"AppData\Local\Steam\htmlcache\Code Cache",
+    r"AppData\Local\Steam\htmlcache\GPUCache",
+    r"AppData\Local\Steam\htmlcache\DawnWebGPUCache",
+
+    r"AppData\Local\ms-playwright",
+
+    # Microsoft Edge (системный кэш)
+    r"AppData\Local\Microsoft\Edge\User Data\Default\Cache",
+    r"AppData\Local\Microsoft\Edge\User Data\Default\Code Cache",
+    r"AppData\Local\Microsoft\Edge\User Data\Default\Service Worker",
+    r"AppData\Local\Microsoft\Edge\User Data\Default\GPUCache",
+    r"AppData\Local\Microsoft\Edge\User Data\Default\DawnWebGPUCache",
+    r"AppData\Local\Microsoft\Edge\User Data\Default\DawnGraphiteCache",
+    r"AppData\Local\Microsoft\Edge\User Data\Default\DawnCache",
+
+    # Pixso (UI/UX Design tool)
+    r"AppData\Roaming\Pixso\Cache",
+    r"AppData\Roaming\Pixso\Code Cache",
+    r"AppData\Roaming\Pixso\Service Worker",
+    r"AppData\Roaming\Pixso\GPUCache",
+    r"AppData\Roaming\Pixso\DawnWebGPUCache",
+    r"AppData\Roaming\Pixso\DawnGraphiteCache",
+    r"AppData\Roaming\Pixso\DawnCache",
+
+    r".lmstudio\server-logs",
+
+    r".nuget\packages",
+]
+
+SQUIRREL_APPS = [
+    r"AppData\Local\FACEIT",
+    r"AppData\Local\GitHubDesktop"
 ]
 
 # Пути, не привязанные к пользователям
@@ -129,6 +169,129 @@ for user in users:
                     try_remove_file(file)
         except OSError:
             pass
+
+    # --- Очистка старых версий Squirrel-приложений (FACEIT, GitHub Desktop и др.) ---
+    for rel_app_path in SQUIRREL_APPS:
+        full_app_path = os.path.join(user_path, rel_app_path)
+        if os.path.exists(full_app_path):
+            app_name = os.path.basename(rel_app_path)
+            try:
+                # 1. Находим все папки версий вида app-X.X.X
+                app_dirs = [
+                    x for x in os.listdir(full_app_path)
+                    if os.path.isdir(os.path.join(full_app_path, x)) and x.startswith("app-")
+                ]
+
+                # Сортируем версии (чтобы свежая оказалась в конце)
+                app_dirs.sort(key=lambda x: [int(p) for p in x.replace("app-", "").split(".") if p.isdigit()])
+
+                # Если версий больше одной — стираем все старые, оставляя последнюю
+                if len(app_dirs) > 1:
+                    old_apps = app_dirs[:-1]
+                    for old in old_apps:
+                        print_color(f"  Удаление старой версии {app_name}: {old}", Colors.WARNING)
+                        try_remove_dir(os.path.join(full_app_path, old))
+            except OSError:
+                pass
+
+    # --- Очистка старых движков LM Studio (llama.cpp) ---
+    lm_backends = os.path.join(user_path, r".lmstudio\extensions\backends")
+    if os.path.exists(lm_backends):
+        try:
+            # Находим все версии движков llama.cpp
+            llama_dirs = [
+                x for x in os.listdir(lm_backends)
+                if os.path.isdir(os.path.join(lm_backends, x)) and x.startswith("llama.cpp-")
+            ]
+            llama_dirs.sort()  # Сортируем по имени/версии
+
+            # Если версий больше двух — оставляем 2 самые свежие, остальные удаляем
+            if len(llama_dirs) > 2:
+                old_backends = llama_dirs[:-2]
+                for old in old_backends:
+                    print_color(f"  Удаление старого бекэнда LM Studio: {old}", Colors.WARNING)
+                    try_remove_dir(os.path.join(lm_backends, old))
+        except OSError:
+            pass
+
+# --- Очистка общего uv-кэша ---
+# Возрастной фильтр здесь не подходит: удаление распакованных пакетов из archive-v0
+# заставит активные проекты скачивать их заново. Поэтому используется `uv cache prune`:
+# он убирает только недостижимые (dangling) записи и устаревшие окружения, а всё,
+# на что ссылаются существующие окружения, остаётся в кэше.
+print_color("--- Запуск очистки общего uv-кэша ---", Colors.HEADER)
+
+UV_CACHE_DIRS = [
+    os.environ.get('UV_CACHE_DIR'),
+    r"C:\Shared_UV\cache",
+]
+
+
+def find_uv():
+    """Ищет uv: сначала в PATH, затем в типовых местах установки."""
+    found = shutil.which('uv')
+    if found:
+        return found
+
+    candidates = [
+        os.path.join(os.environ.get('SystemDrive', 'C:') + os.sep, 'tools', 'uv', 'uv.exe'),
+        os.path.join(os.path.expanduser('~'), '.local', 'bin', 'uv.exe'),
+    ]
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def prune_uv_cache(cache_dir, uv_exe):
+    """Чистит uv-кэш без потери нужных пакетов: prune + брошенные .tmp-папки старше N дней."""
+    if not os.path.isdir(cache_dir):
+        return
+
+    print_color(f"Обработка uv-кэша: {cache_dir}", Colors.GRAY)
+
+    if uv_exe:
+        try:
+            result = subprocess.run(
+                [uv_exe, "cache", "prune", "--cache-dir", cache_dir],
+                capture_output=True, text=True, timeout=3600
+            )
+            output = (result.stdout + result.stderr).strip()
+            if result.returncode == 0:
+                print_color("  -> uv cache prune выполнен", Colors.OKGREEN)
+                if output:
+                    print_color(f"     {output.splitlines()[-1]}", Colors.GRAY)
+            else:
+                print_color(f"  uv cache prune завершился с кодом {result.returncode}", Colors.WARNING)
+        except (OSError, subprocess.SubprocessError) as error:
+            print_color(f"  Не удалось выполнить uv cache prune: {error}", Colors.WARNING)
+    else:
+        print_color("  uv не найден, prune пропущен", Colors.WARNING)
+
+    # .tmpXXXXXX остаются после прерванных запусков uv; свежие (возможно, активные) не трогаем
+    limit_time = time.time() - (args.days * 86400) if args.days > 0 else None
+    removed = 0
+    try:
+        tmp_entries = [x for x in os.listdir(cache_dir) if x.startswith('.tmp')]
+    except OSError:
+        tmp_entries = []
+
+    for name in tmp_entries:
+        tmp_path = os.path.join(cache_dir, name)
+        try:
+            if limit_time is None or os.path.getmtime(tmp_path) < limit_time:
+                try_remove_dir(tmp_path)
+                removed += 1
+        except OSError:
+            pass
+
+    if removed > 0:
+        print_color(f"  -> Удалено брошенных .tmp-папок: {removed}", Colors.OKGREEN)
+
+
+uv_exe_path = find_uv()
+for uv_cache_dir in dict.fromkeys(x for x in UV_CACHE_DIRS if x):
+    prune_uv_cache(uv_cache_dir, uv_exe_path)
 
 # --- Системная очистка ---
 print_color("--- Запуск системной очистки ---", Colors.HEADER)
