@@ -16,7 +16,12 @@ USERS_DIR = r"C:\Users"
 # Список относительных путей (статические)
 RELATIVE_PATHS = [
     r"AppData\Local\Temp",
+    r"AppData\Local\SquirrelTemp",
     r"AppData\Local\CrashDumps",
+
+    # DisplayFusion CrashDumps (полные дампы памяти, до ~500 МБ каждый)
+    r"AppData\Local\Binary Fortress Software\DisplayFusion\CrashDumps",
+
     r"AppData\Local\Microsoft\Edge\User Data\BrowserMetrics",
     r"AppData\Local\Google\Chrome\User Data\BrowserMetrics",
 
