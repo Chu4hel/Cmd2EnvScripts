@@ -4,7 +4,8 @@ import time
 
 
 class Colors:
-    HEADER = '\033[96m'  # Cyan
+    HEADER = '\033[95m'  # Purple
+    CYAN = '\033[96m'  # Cyan
     OKGREEN = '\033[92m'  # Green
     WARNING = '\033[93m'  # Yellow
     GRAY = '\033[90m'  # Gray
