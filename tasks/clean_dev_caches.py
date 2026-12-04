@@ -219,6 +219,7 @@ for user in users:
 # заставит активные проекты скачивать их заново. Поэтому используется `uv cache prune`:
 # он убирает только недостижимые (dangling) записи и устаревшие окружения, а всё,
 # на что ссылаются существующие окружения, остаётся в кэше.
+# Защита: без рабочего uv в кэше не удаляется ничего, и чистка не идёт по постороннему каталогу.
 print_color("--- Запуск очистки общего uv-кэша ---", Colors.HEADER)
 
 UV_CACHE_DIRS = [
@@ -226,47 +227,85 @@ UV_CACHE_DIRS = [
     r"C:\Shared_UV\cache",
 ]
 
+UV_CACHE_BUCKETS = (
+    'archive-v', 'wheels-v', 'sdists-v', 'built-wheels-v',
+    'environments-v', 'git-v', 'simple-v', 'builds-v', 'files-v',
+)
+
 
 def find_uv():
-    """Ищет uv: сначала в PATH, затем в типовых местах установки."""
-    found = shutil.which('uv')
-    if found:
-        return found
+    """Ищет uv и проверяет, что найденный файл действительно uv. Возвращает путь или None."""
+    home = os.path.expanduser('~')
+    local_app_data = os.environ.get('LOCALAPPDATA') or os.path.join(home, 'AppData', 'Local')
 
-    candidates = [
+    candidates = [shutil.which('uv'), shutil.which('uv.exe')]
+    candidates += [
         os.path.join(os.environ.get('SystemDrive', 'C:') + os.sep, 'tools', 'uv', 'uv.exe'),
-        os.path.join(os.path.expanduser('~'), '.local', 'bin', 'uv.exe'),
+        os.path.join(home, '.local', 'bin', 'uv.exe'),
+        os.path.join(home, '.cargo', 'bin', 'uv.exe'),
+        os.path.join(local_app_data, 'Microsoft', 'WinGet', 'Links', 'uv.exe'),
+        os.path.join(os.environ.get('ProgramFiles', r'C:\Program Files'), 'uv', 'uv.exe'),
     ]
-    for candidate in candidates:
-        if os.path.isfile(candidate):
+
+    for candidate in dict.fromkeys(x for x in candidates if x):
+        if not os.path.isfile(candidate):
+            continue
+        try:
+            check = subprocess.run([candidate, '--version'], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if check.returncode == 0 and check.stdout.strip().startswith('uv '):
             return candidate
+        print_color(f"  {candidate} не похож на uv, пропуск", Colors.WARNING)
     return None
 
 
+def looks_like_uv_cache(cache_dir):
+    """Страхует от чистки постороннего каталога, если UV_CACHE_DIR задан неверно."""
+    try:
+        entries = os.listdir(cache_dir)
+    except OSError:
+        return False
+    if 'CACHEDIR.TAG' in entries:
+        return True
+    return any(name.startswith(UV_CACHE_BUCKETS) for name in entries)
+
+
 def prune_uv_cache(cache_dir, uv_exe):
-    """Чистит uv-кэш без потери нужных пакетов: prune + брошенные .tmp-папки старше N дней."""
+    """Чистит uv-кэш только через успешный `uv cache prune`; иначе ничего не удаляет."""
     if not os.path.isdir(cache_dir):
-        return
+        return False
+
+    if not looks_like_uv_cache(cache_dir):
+        print_color(f"  {cache_dir} не похож на uv-кэш, чистка пропущена", Colors.WARNING)
+        return False
 
     print_color(f"Обработка uv-кэша: {cache_dir}", Colors.GRAY)
 
-    if uv_exe:
-        try:
-            result = subprocess.run(
-                [uv_exe, "cache", "prune", "--cache-dir", cache_dir],
-                capture_output=True, text=True, timeout=3600
-            )
-            output = (result.stdout + result.stderr).strip()
-            if result.returncode == 0:
-                print_color("  -> uv cache prune выполнен", Colors.OKGREEN)
-                if output:
-                    print_color(f"     {output.splitlines()[-1]}", Colors.GRAY)
-            else:
-                print_color(f"  uv cache prune завершился с кодом {result.returncode}", Colors.WARNING)
-        except (OSError, subprocess.SubprocessError) as error:
-            print_color(f"  Не удалось выполнить uv cache prune: {error}", Colors.WARNING)
-    else:
-        print_color("  uv не найден, prune пропущен", Colors.WARNING)
+    if not uv_exe:
+        print_color("  uv недоступен: кэш не трогаем, чтобы проекты не качали пакеты заново", Colors.WARNING)
+        return False
+
+    pruned = False
+    try:
+        result = subprocess.run(
+            [uv_exe, "cache", "prune", "--cache-dir", cache_dir],
+            capture_output=True, text=True, timeout=3600
+        )
+        output = (result.stdout + result.stderr).strip()
+        if result.returncode == 0:
+            pruned = True
+            print_color("  -> uv cache prune выполнен", Colors.OKGREEN)
+            if output:
+                print_color(f"     {output.splitlines()[-1]}", Colors.GRAY)
+        else:
+            reason = output.splitlines()[-1] if output else 'без пояснений'
+            print_color(f"  uv cache prune завершился с кодом {result.returncode} ({reason}), кэш не трогаем", Colors.WARNING)
+    except (OSError, subprocess.SubprocessError) as error:
+        print_color(f"  Не удалось выполнить uv cache prune: {error}. Кэш не трогаем", Colors.WARNING)
+
+    if not pruned:
+        return False
 
     # .tmpXXXXXX остаются после прерванных запусков uv; свежие (возможно, активные) не трогаем
     limit_time = time.time() - (args.days * 86400) if args.days > 0 else None
@@ -288,8 +327,16 @@ def prune_uv_cache(cache_dir, uv_exe):
     if removed > 0:
         print_color(f"  -> Удалено брошенных .tmp-папок: {removed}", Colors.OKGREEN)
 
+    return True
+
 
 uv_exe_path = find_uv()
+if uv_exe_path is None:
+    print_color("uv не найден в PATH и типовых местах установки — общий uv-кэш оставлен без изменений.", Colors.WARNING)
+    print_color("  Установите uv: winget install --id=astral-sh.uv (или pip install uv)", Colors.GRAY)
+else:
+    print_color(f"  Используется uv: {uv_exe_path}", Colors.GRAY)
+
 for uv_cache_dir in dict.fromkeys(x for x in UV_CACHE_DIRS if x):
     prune_uv_cache(uv_cache_dir, uv_exe_path)
 
