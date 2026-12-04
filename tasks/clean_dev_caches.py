@@ -10,6 +10,10 @@ from _utils import print_color, Colors, cleanup_folder, try_remove_file, try_rem
 # Аргументы
 parser = argparse.ArgumentParser(description='Clean developer caches.')
 parser.add_argument('--days', type=int, default=30, help='Delete files older than N days')
+parser.add_argument('--uv-stale-days', type=int, default=90,
+                    help='Удалять пакеты и окружения из uv-кэша, не изменявшиеся дольше N дней (по умолчанию 90)')
+parser.add_argument('--uv-dry-run', action='store_true',
+                    help='Только показать, что будет удалено из uv-кэша, без удаления')
 args = parser.parse_args()
 
 USERS_DIR = r"C:\Users"
@@ -271,6 +275,84 @@ def looks_like_uv_cache(cache_dir):
     return any(name.startswith(UV_CACHE_BUCKETS) for name in entries)
 
 
+def newest_mtime_and_size(path):
+    """Возвращает (самый свежий mtime внутри записи, размер в байтах)."""
+    try:
+        newest = os.path.getmtime(path)
+    except OSError:
+        return None, 0
+
+    if not os.path.isdir(path):
+        try:
+            return newest, os.path.getsize(path)
+        except OSError:
+            return newest, 0
+
+    size = 0
+    for root, _, files in os.walk(path):
+        for file_name in files:
+            file_path = os.path.join(root, file_name)
+            try:
+                size += os.path.getsize(file_path)
+                newest = max(newest, os.path.getmtime(file_path))
+            except OSError:
+                pass
+    return newest, size
+
+
+def stale_uv_entries(cache_dir, stale_days):
+    """Записи uv-кэша (пакеты, окружения, git/simple-кэш), не изменявшиеся дольше stale_days."""
+    cutoff = time.time() - stale_days * 86400
+    try:
+        buckets = [x for x in os.listdir(cache_dir) if x.startswith(UV_CACHE_BUCKETS)]
+    except OSError:
+        return []
+
+    stale = []
+    for bucket in buckets:
+        bucket_path = os.path.join(cache_dir, bucket)
+        if not os.path.isdir(bucket_path):
+            continue
+        try:
+            entries = os.listdir(bucket_path)
+        except OSError:
+            continue
+        for name in entries:
+            # .lock, .gitignore, CACHEDIR.TAG и брошенные .tmp* не трогаем
+            if name.startswith('.'):
+                continue
+            entry_path = os.path.join(bucket_path, name)
+            newest, size = newest_mtime_and_size(entry_path)
+            if newest is not None and newest < cutoff:
+                stale.append((entry_path, size, newest))
+    return stale
+
+
+def prune_stale_uv_entries(cache_dir, stale_days):
+    """Удаляет записи кэша старше stale_days (сами пакеты скачаются заново при необходимости)."""
+    stale = stale_uv_entries(cache_dir, stale_days)
+    if not stale:
+        print_color(f"  Записей старше {stale_days} дн. нет", Colors.GRAY)
+        return
+
+    total_size = sum(size for _, size, _ in stale)
+    removed = 0
+    for entry_path, _, _ in stale:
+        try:
+            if os.path.isdir(entry_path):
+                try_remove_dir(entry_path)
+            else:
+                os.remove(entry_path)
+            removed += 1
+        except OSError:
+            pass
+
+    print_color(
+        f"  -> Удалено записей кэша старше {stale_days} дн.: {removed} ({total_size / 2 ** 30:.2f} ГБ)",
+        Colors.OKGREEN
+    )
+
+
 def prune_uv_cache(cache_dir, uv_exe):
     """Чистит uv-кэш только через успешный `uv cache prune`; иначе ничего не удаляет."""
     if not os.path.isdir(cache_dir):
@@ -281,6 +363,17 @@ def prune_uv_cache(cache_dir, uv_exe):
         return False
 
     print_color(f"Обработка uv-кэша: {cache_dir}", Colors.GRAY)
+
+    if args.uv_dry_run:
+        stale = stale_uv_entries(cache_dir, args.uv_stale_days)
+        total = sum(size for _, size, _ in stale)
+        print_color(
+            f"  dry-run: старше {args.uv_stale_days} дн. — {len(stale)} записей ({total / 2 ** 30:.2f} ГБ), ничего не удалено",
+            Colors.WARNING
+        )
+        for entry_path, size, _ in sorted(stale, key=lambda x: x[1], reverse=True)[:5]:
+            print_color(f"     {entry_path} — {size / 2 ** 20:.1f} МБ", Colors.GRAY)
+        return True
 
     if not uv_exe:
         print_color("  uv недоступен: кэш не трогаем, чтобы проекты не качали пакеты заново", Colors.WARNING)
@@ -326,6 +419,8 @@ def prune_uv_cache(cache_dir, uv_exe):
 
     if removed > 0:
         print_color(f"  -> Удалено брошенных .tmp-папок: {removed}", Colors.OKGREEN)
+
+    prune_stale_uv_entries(cache_dir, args.uv_stale_days)
 
     return True
 
