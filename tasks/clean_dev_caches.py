@@ -14,6 +14,8 @@ parser.add_argument('--uv-stale-days', type=int, default=90,
                     help='Удалять пакеты и окружения из uv-кэша, не изменявшиеся дольше N дней (по умолчанию 90)')
 parser.add_argument('--uv-dry-run', action='store_true',
                     help='Только показать, что будет удалено из uv-кэша, без удаления')
+parser.add_argument('--skip-package-cache', action='store_true',
+                    help=r'Не чистить C:\ProgramData\Package Cache (склад установщиков Windows)')
 args = parser.parse_args()
 
 USERS_DIR = r"C:\Users"
@@ -435,6 +437,54 @@ else:
 for uv_cache_dir in dict.fromkeys(x for x in UV_CACHE_DIRS if x):
     prune_uv_cache(uv_cache_dir, uv_exe_path)
 
+# --- Склад установщиков Windows (Package Cache) ---
+# Здесь лежат оригинальные .msi/.exe установленных продуктов: они нужны при
+# «Изменить/Восстановить/Удалить» (Visual Studio, .NET, VC++ Redist и т.п.).
+# Удаление записей старше --days освобождает место, но ремонт/удаление таких
+# продуктов позже потребует повторной загрузки установщика. Отключить: --skip-package-cache.
+PACKAGE_CACHE_DIR = r"C:\ProgramData\Package Cache"
+
+
+def clean_package_cache(package_cache_dir, days_old):
+    """Удаляет целиком записи склада установщиков, не изменявшиеся дольше days_old дней."""
+    if not os.path.isdir(package_cache_dir):
+        return
+
+    cutoff = time.time() - days_old * 86400
+    print_color(f"Обработка склада установщиков: {package_cache_dir}", Colors.GRAY)
+
+    try:
+        entries = os.listdir(package_cache_dir)
+    except OSError as error:
+        print_color(f"  Нет доступа: {error}", Colors.WARNING)
+        return
+
+    freed = 0
+    removed = 0
+    failed = 0
+    for name in entries:
+        entry_path = os.path.join(package_cache_dir, name)
+        newest, size = newest_mtime_and_size(entry_path)
+        if newest is None or newest >= cutoff:
+            continue
+        try:
+            if os.path.isdir(entry_path):
+                shutil.rmtree(entry_path)
+            else:
+                os.remove(entry_path)
+            removed += 1
+            freed += size
+        except OSError:
+            failed += 1
+
+    if removed or failed:
+        print_color(f"  -> Удалено записей: {removed} (освобождено {freed / 2 ** 30:.2f} ГБ)", Colors.OKGREEN)
+    if failed:
+        print_color(f"  Не удалось удалить: {failed} (нужны права администратора)", Colors.WARNING)
+    if not removed and not failed:
+        print_color(f"  Записей старше {days_old} дн. нет", Colors.GRAY)
+
+
 # --- Системная очистка ---
 print_color("--- Запуск системной очистки ---", Colors.HEADER)
 
@@ -450,6 +500,11 @@ for sys_path in SYSTEM_PATHS:
         count = cleanup_folder(sys_path, days_old=args.days)
         if count > 0:
             print_color(f"  -> Удалено файлов: {count}", Colors.OKGREEN)
+
+if args.skip_package_cache:
+    print_color("Склад установщиков (Package Cache) пропущен по --skip-package-cache", Colors.GRAY)
+else:
+    clean_package_cache(PACKAGE_CACHE_DIR, args.days)
 
 # Если нужно принудительно очистить корзину полностью (без учета дней),
 # можно добавить вызов команды rd /s /q (но лучше придерживаться вашего фильтра по дням)
