@@ -2,7 +2,9 @@ import argparse
 import glob
 import os
 import shutil
+import stat
 import subprocess
+import sys
 import time
 
 from _utils import print_color, Colors, cleanup_folder, try_remove_file, try_remove_dir
@@ -16,7 +18,266 @@ parser.add_argument('--uv-dry-run', action='store_true',
                     help='Только показать, что будет удалено из uv-кэша, без удаления')
 parser.add_argument('--skip-package-cache', action='store_true',
                     help=r'Не чистить C:\ProgramData\Package Cache (склад установщиков Windows)')
+parser.add_argument('--agent-chats', action='store_true',
+                    help='Режим очистки чатов ИИ-агентов (обычная очистка кэшей не запускается)')
+parser.add_argument('--agent-profile', default=r'C:\Users\SergoWork',
+                    help='Профиль пользователя, где лежат папки агентов')
+parser.add_argument('--agent-retention-days', type=int, default=90,
+                    help='Чаты без активности старше N дней идут в карантин (по умолчанию 90)')
+parser.add_argument('--agent-dead-years', type=float, default=1.5,
+                    help='Целая папка агента, если всё внутри старше N лет (по умолчанию 1.5)')
+parser.add_argument('--agent-archive', default=r'C:\Users\SergoWork\_agent_chat_archive',
+                    help='Куда перемещать кандидатов вместо немедленного удаления')
+parser.add_argument('--agent-apply', action='store_true',
+                    help='Реально перемещать в карантин (по умолчанию только dry-run)')
+parser.add_argument('--agent-purge-archive', action='store_true',
+                    help='Удалять из архива файлы старше --agent-retention-days')
 args = parser.parse_args()
+
+# ---------------------------------------------------------------------------
+# Автоочистка чатов ИИ-агентов. Выделенный режим: --agent-chats.
+# Ничего не делает без --agent-apply: по умолчанию только печатает кандидатов.
+# ---------------------------------------------------------------------------
+
+AGENT_PROFILE = args.agent_profile
+AGENT_ARCHIVE = args.agent_archive
+
+# Только эти папки считаются папками ИИ-агентов. Junction/симлинки не трогаем.
+AGENT_FOLDERS = [
+    ".agent_inbox", ".agent_outbox", ".browser-stealth-mcp", ".codebuddy",
+    ".codeium", ".gemini", ".gigacode", ".gigacode-desktop", ".issues",
+    ".knowledge-center-context", ".ML AI Code", ".mlai", ".qmind", ".qoder",
+    ".qwen", ".sheetagent", ".trae", ".trae-aicc", ".windsurf", ".workbuddy",
+    ".workbuddy-ai", ".workbuddy-key-fallback", "ai_completion", "data",
+    "ML AI Code", "profile", "prompts",
+]
+
+
+def agent_listdir(path):
+    try:
+        return os.listdir(path)
+    except OSError:
+        return []
+
+
+def agent_is_reparse(path):
+    try:
+        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+        return bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    except (AttributeError, OSError):
+        return False
+
+
+def agent_last_activity(path):
+    """Самая свежая mtime внутри файла/папки. Это и есть 'последнее использование'."""
+    try:
+        if os.path.isfile(path):
+            return os.path.getmtime(path)
+        if not os.path.isdir(path) or agent_is_reparse(path):
+            return None
+        newest = os.path.getmtime(path)
+        for root, dirs, files in os.walk(path, topdown=True, onerror=lambda e: None):
+            dirs[:] = [d for d in dirs if not agent_is_reparse(os.path.join(root, d))]
+            for name in files:
+                fp = os.path.join(root, name)
+                try:
+                    if agent_is_reparse(fp):
+                        continue
+                    m = os.path.getmtime(fp)
+                    if m > newest:
+                        newest = m
+                except OSError:
+                    pass
+        return newest
+    except OSError:
+        return None
+
+
+def agent_size(path):
+    if os.path.isfile(path):
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return 0
+    total = 0
+    for root, dirs, files in os.walk(path, topdown=True, onerror=lambda e: None):
+        dirs[:] = [d for d in dirs if not agent_is_reparse(os.path.join(root, d))]
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def agent_rel(path):
+    try:
+        return os.path.relpath(path, AGENT_PROFILE)
+    except ValueError:
+        return os.path.basename(path.rstrip(os.sep))
+
+
+def agent_archive_path(src):
+    base = os.path.join(AGENT_ARCHIVE, time.strftime("%Y-%m"), agent_rel(src))
+    dest, i = base, 1
+    while os.path.exists(dest):
+        dest = f"{base}.{i}"
+        i += 1
+    return dest
+
+
+def agent_move(src):
+    dest = agent_archive_path(src)
+    try:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.move(src, dest)
+        return dest
+    except (OSError, shutil.Error) as error:
+        print_color(f"  Не удалось переместить {src}: {error}", Colors.WARNING)
+        return None
+
+
+def agent_collect_chats(cutoff):
+    """Список (группа, путь) для чатов, у которых последняя активность старше cutoff."""
+    out = []
+    gemini = os.path.join(AGENT_PROFILE, ".gemini", "antigravity-cli")
+
+    for name in agent_listdir(os.path.join(gemini, "conversations")):
+        p = os.path.join(gemini, "conversations", name)
+        if os.path.isfile(p) and name.lower().endswith(".db"):
+            m = agent_last_activity(p)
+            if m is not None and m < cutoff:
+                out.append(("Gemini/conversations", p))
+
+    brain = os.path.join(gemini, "brain")
+    for name in agent_listdir(brain):
+        p = os.path.join(brain, name)
+        if os.path.isdir(p) and not agent_is_reparse(p):
+            m = agent_last_activity(p)
+            if m is not None and m < cutoff:
+                out.append(("Gemini/brain", p))
+
+    sessions = os.path.join(AGENT_PROFILE, ".mlai", "sessions")
+    for name in agent_listdir(sessions):
+        p = os.path.join(sessions, name)
+        if os.path.isdir(p) and not agent_is_reparse(p):
+            m = agent_last_activity(p)
+            if m is not None and m < cutoff:
+                out.append(("MLAI/sessions", p))
+
+    chats = os.path.join(AGENT_PROFILE, "ML AI Code", "Chats")
+    for name in agent_listdir(chats):
+        p = os.path.join(chats, name)
+        if os.path.isdir(p) and name.startswith("chat-") and not agent_is_reparse(p):
+            m = agent_last_activity(p)
+            if m is not None and m < cutoff:
+                out.append(("ML AI Code/Chats", p))
+
+    for rel, group in ((r".qoder\projects", "Qoder/projects"),
+                       (r".workbuddy-ai\projects", "WorkBuddy/projects")):
+        root = os.path.join(AGENT_PROFILE, rel)
+        if not os.path.isdir(root):
+            continue
+        for r, dirs, files in os.walk(root, topdown=True, onerror=lambda e: None):
+            dirs[:] = [d for d in dirs if not agent_is_reparse(os.path.join(r, d))]
+            for name in files:
+                if not name.lower().endswith(".jsonl"):
+                    continue
+                p = os.path.join(r, name)
+                m = agent_last_activity(p)
+                if m is not None and m < cutoff:
+                    out.append((group, p))
+    return out
+
+
+def agent_collect_dead_folders(dead_cutoff):
+    out = []
+    for name in AGENT_FOLDERS:
+        p = os.path.join(AGENT_PROFILE, name)
+        if not os.path.isdir(p) or agent_is_reparse(p):
+            continue
+        m = agent_last_activity(p)
+        if m is not None and m < dead_cutoff:
+            out.append(p)
+    return out
+
+
+def clean_agent_chats():
+    print_color(f"--- Автоочистка чатов ИИ-агентов (профиль: {AGENT_PROFILE}) ---", Colors.HEADER)
+    cutoff = time.time() - args.agent_retention_days * 86400
+    dead_cutoff = time.time() - args.agent_dead_years * 365.25 * 86400
+
+    chats = agent_collect_chats(cutoff)
+    by_group = {}
+    for group, path in chats:
+        by_group.setdefault(group, []).append(path)
+    for group in sorted(by_group):
+        items = by_group[group]
+        mb = sum(agent_size(p) for p in items) / 2 ** 20
+        print_color(f"  {group}: {len(items)} объектов, {mb:.1f} МБ", Colors.GRAY)
+
+    if by_group.get("WorkBuddy/projects"):
+        print_color("  Внимание: после карантина WorkBuddy проверьте storage\\...\\conversation-list.json",
+                    Colors.WARNING)
+
+    dead = agent_collect_dead_folders(dead_cutoff)
+    dead_mb = sum(agent_size(p) for p in dead) / 2 ** 20
+    print_color(f"  Папки агентов без активности >{args.agent_dead_years} лет: {len(dead)}, {dead_mb:.1f} МБ",
+                Colors.GRAY)
+
+    total = len(chats) + len(dead)
+    if total == 0:
+        print_color("  Кандидатов нет", Colors.OKGREEN)
+        return
+
+    if not args.agent_apply:
+        print_color(f"  DRY-RUN: {total} объектов в карантин НЕ перемещено. Добавьте --agent-apply",
+                    Colors.WARNING)
+        for _, p in chats[:15]:
+            print_color(f"     {p}", Colors.GRAY)
+        if len(chats) > 15:
+            print_color(f"     ... и ещё {len(chats) - 15} чатов", Colors.GRAY)
+        for p in dead:
+            print_color(f"     [вся папка] {p}", Colors.WARNING)
+        return
+
+    moved = 0
+    for _, p in chats:
+        if agent_move(p):
+            moved += 1
+    for p in dead:
+        dest = agent_move(p)
+        if dest:
+            print_color(f"  Вся папка в карантин: {p} -> {dest}", Colors.WARNING)
+            moved += 1
+    print_color(f"  Перемещено в карантин: {moved} (архив: {AGENT_ARCHIVE})", Colors.OKGREEN)
+
+    if args.agent_purge_archive and os.path.isdir(AGENT_ARCHIVE):
+        purge_cutoff = time.time() - args.agent_retention_days * 86400
+        removed = 0
+        for root, dirs, files in os.walk(AGENT_ARCHIVE, topdown=False):
+            for name in files:
+                p = os.path.join(root, name)
+                try:
+                    if os.path.getmtime(p) < purge_cutoff:
+                        os.remove(p)
+                        removed += 1
+                except OSError:
+                    pass
+            for name in dirs:
+                p = os.path.join(root, name)
+                try:
+                    if not os.listdir(p) and os.path.getmtime(p) < purge_cutoff:
+                        os.rmdir(p)
+                except OSError:
+                    pass
+        print_color(f"  Из архива удалено файлов: {removed}", Colors.WARNING)
+
+
+if args.agent_chats:
+    clean_agent_chats()
+    print_color("--- Готово ---", Colors.HEADER)
+    sys.exit(0)
 
 USERS_DIR = r"C:\Users"
 
